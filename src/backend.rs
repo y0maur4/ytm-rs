@@ -3885,10 +3885,7 @@ impl Backend {
 
     /// A song as its download keeps it, and its cover to go in the file.
     async fn as_saved(&self, t: &Track) -> (Track, Option<Vec<u8>>) {
-        let cover = match model::pick(&t.thumbs, 120).map(|u| sized(u, 1200)) {
-            Some(url) => async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec()),
-            None => None,
-        };
+        let cover = self.saved_cover(t).await;
         let mut t = t.clone();
         // Not every list gives a song's plays (album pages often don't): keep them with the download.
         if t.plays.is_none() {
@@ -3898,6 +3895,31 @@ impl Backend {
             }
         }
         (t, cover)
+    }
+
+    /// The cover for a downloaded file, as JPEG or PNG (what tags take). The large size is
+    /// asked for first, then the listed one, each twice. None when all of that fails.
+    async fn saved_cover(&self, t: &Track) -> Option<Vec<u8>> {
+        let Some(listed) = model::pick(&t.thumbs, 120) else {
+            log::warn!("download {}: the song lists no cover", t.id);
+            return None;
+        };
+        for url in [sized(listed, 1200), listed.to_owned()] {
+            for _ in 0..2 {
+                let got = async { self.http().get(&url).send().await?.error_for_status()?.bytes().await };
+                match got.await {
+                    Ok(bytes) => match taggable_cover(bytes.to_vec()) {
+                        Some(cover) => return Some(cover),
+                        // The same bytes would come again: try the other address.
+                        None => break,
+                    },
+                    Err(e) => log::debug!("download {}: cover: {e:#}", t.id),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        log::warn!("download {}: saved without a cover", t.id);
+        None
     }
 
     /// The song downloaded from one of the user's own sources, where they've asked for
@@ -5091,6 +5113,17 @@ impl Drop for Removed {
 /// length YouTube Music gives, which the file is then held to.
 fn own_download(asked: bool, t: &Track) -> Option<crate::sources::Song> {
     crate::sources::song(t).filter(|s| asked && s.duration.is_some())
+}
+
+/// A JPEG or PNG as it is, a WebP converted to JPEG, and nothing for anything else.
+fn taggable_cover(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(b"\x89PNG") {
+        return Some(bytes);
+    }
+    let rgb = image::load_from_memory(&bytes).ok()?.to_rgb8();
+    let mut jpeg = Vec::new();
+    rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92)).ok()?;
+    Some(jpeg)
 }
 
 /// A song's download from the first of the user's sources, in their order, that has it,
@@ -9992,4 +10025,20 @@ mod own_source_tests {
         assert!(file.cancelled());
     }
 
+}
+
+#[cfg(test)]
+mod cover_tests {
+    #[test]
+    fn covers_are_made_into_a_type_tags_take() {
+        let webp = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(2, 2).write_to(&mut out, image::ImageFormat::WebP).unwrap();
+            out.into_inner()
+        };
+        assert!(super::taggable_cover(webp).unwrap().starts_with(&[0xff, 0xd8]));
+        let jpeg = vec![0xff, 0xd8, 1, 2];
+        assert_eq!(super::taggable_cover(jpeg.clone()), Some(jpeg));
+        assert_eq!(super::taggable_cover(b"<html>".to_vec()), None);
+    }
 }
